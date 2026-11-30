@@ -17,17 +17,23 @@ export def request [session: record, endpoint: string, --post, --data: any, --xr
 	$response.obj?
 }
 
+def csrf-token [page: string] {
+	let tokens = ($page | parse --regex '<meta name="csrf-token" content="(?P<token>[^"]+)"')
+	ensure (($tokens | length) == 1) 'Cannot read 3X-UI CSRF token'
+	$tokens.0.token
+}
+
 # 登录面板并将临时会话传给闭包，结束时清理Cookie文件
 export def with-panel [ctx: record, body: closure] {
 	with-temp {|temp|
 		let cookie = ($temp | path join cookies)
 		let url = $"http://127.0.0.1:($ctx.constants.'3xpanelPort')/($ctx.constants.'3xpanelUriPath')"
-		let page = (curl-text -- -c $cookie $"($url)/")
-		let tokens = ($page | parse --regex '<meta name="csrf-token" content="(?P<token>[^"]+)"')
-		ensure (($tokens | length) == 1) 'Cannot read 3X-UI CSRF token'
-		let session = {cookie: $cookie, url: $url, csrf: $tokens.0.token}
+		let csrf = (csrf-token (curl-text -- -c $cookie $"($url)/"))
+		let session = {cookie: $cookie, url: $url, csrf: $csrf}
 		request $session /login --data {username: $ctx.constants.'3xusername', password: $ctx.constants.'3xpassword', twoFactorCode: ''} | ignore
-		do $body $session
+		# 3X-UI登录后会轮换CSRF令牌；继续用登录前的令牌提交写请求会返回403
+		let csrf = (csrf-token (curl-text -- -b $cookie -c $cookie $"($url)/panel/"))
+		do $body ($session | update csrf $csrf)
 	}
 }
 
