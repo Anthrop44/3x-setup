@@ -12,15 +12,25 @@ export def request [session: record, endpoint: string, --post, --data: any, --xr
 		$xray_template | to json --raw | save --force $file
 		$args = ($args | append [--data-urlencode $"xraySetting@($file)" --data-urlencode $"outboundTestUrl=($test_url)"])
 	}
-	let response = (curl-text -- ...$args $"($session.url)($endpoint)" | from json)
+	let response = (try {
+		curl-text -- ...$args $"($session.url)($endpoint)" | from json
+	} catch {|err| error make {msg: $"3X-UI API request failed: ($endpoint): ($err.msg)"} })
 	ensure ($response.success? == true) $"3X-UI API failed: ($endpoint): ($response.msg? | default 'invalid response')"
 	$response.obj?
 }
 
-def csrf-token [page: string] {
-	let tokens = ($page | parse --regex '<meta name="csrf-token" content="(?P<token>[^"]+)"')
-	ensure (($tokens | length) == 1) 'Cannot read 3X-UI CSRF token'
-	$tokens.0.token
+# 优先从API读取当前会话的令牌；没有可用令牌时从对应的页面读取
+def csrf-token [url: string, cookie: string, page: string]: nothing -> string {
+	try {
+		let response = (curl-text -- -b $cookie -c $cookie $"($url)/csrf-token" | from json)
+		let token = ($response.obj? | default '')
+		ensure ($response.success? == true and ($token | describe) == 'string' and ($token | is-not-empty)) 'Cannot read 3X-UI CSRF token'
+		$token
+	} catch {
+		let tokens = (curl-text -- -b $cookie -c $cookie $"($url)($page)" | parse --regex '<meta name="csrf-token" content="(?P<token>[^"]+)"')
+		ensure (($tokens | length) == 1) 'Cannot read 3X-UI CSRF token'
+		$tokens.0.token
+	}
 }
 
 # 登录面板并将临时会话传给闭包，结束时清理Cookie文件
@@ -28,12 +38,10 @@ export def with-panel [ctx: record, body: closure] {
 	with-temp {|temp|
 		let cookie = ($temp | path join cookies)
 		let url = $"http://127.0.0.1:($ctx.constants.'3xpanelPort')/($ctx.constants.'3xpanelUriPath')"
-		let csrf = (csrf-token (curl-text -- -c $cookie $"($url)/"))
-		let session = {cookie: $cookie, url: $url, csrf: $csrf}
+		let session = {cookie: $cookie, url: $url, csrf: (csrf-token $url $cookie /)}
 		request $session /login --data {username: $ctx.constants.'3xusername', password: $ctx.constants.'3xpassword', twoFactorCode: ''} | ignore
-		# 3X-UI登录后会轮换CSRF令牌；继续用登录前的令牌提交写请求会返回403
-		let csrf = (csrf-token (curl-text -- -b $cookie -c $cookie $"($url)/panel/"))
-		do $body ($session | update csrf $csrf)
+		# 登录会轮换CSRF令牌，后续写请求必须使用登录后的会话令牌
+		do $body ($session | update csrf (csrf-token $url $cookie /panel/))
 	}
 }
 
